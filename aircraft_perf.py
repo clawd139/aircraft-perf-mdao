@@ -495,7 +495,7 @@ def optimize_cruise_speed(params: AircraftParams) -> dict:
 
     # Inputs
     ivc = om.IndepVarComp()
-    ivc.add_output('V', val=120.0, units='m/s', lower=60.0, upper=320.0)
+    ivc.add_output('V', val=100.0, units='m/s', lower=30.0, upper=400.0)
     ivc.add_output('rho', val=atmosphere(params.altitude_cruise)['rho'], units='kg/m**3')
     ivc.add_output('S', val=params.wing_area, units='m**2')
     ivc.add_output('CD0', val=params.CD0)
@@ -537,9 +537,9 @@ def optimize_cruise_speed(params: AircraftParams) -> dict:
     model.connect('drag_calc.D', 'fuel_per_dist.D')
     model.connect('V', 'fuel_per_dist.V')
 
-    # Objective and design var
-    model.add_objective('fuel_per_dist.fpd')
-    model.add_design_var('V', lower=60.0, upper=320.0)
+    # Objective and design var — scale for optimizer convergence
+    model.add_objective('fuel_per_dist.fpd', ref=0.01)
+    model.add_design_var('V', lower=30.0, upper=400.0, ref=200.0)
 
     prob.driver = om.ScipyOptimizeDriver()
     prob.driver.options['optimizer'] = 'SLSQP'
@@ -547,8 +547,6 @@ def optimize_cruise_speed(params: AircraftParams) -> dict:
     prob.driver.options['tol'] = 1e-9
 
     prob.setup()
-    # Use finite difference for derivatives
-    model.approx_totals(method='fd', step=0.1)
     prob.run_model()
 
     # Run optimization
@@ -619,8 +617,8 @@ def optimize_loiter_speed(params: AircraftParams) -> dict:
     ), promotes=['TSFC'])
     model.connect('drag_calc.D', 'fuel_rate.D')
 
-    model.add_objective('fuel_rate.fr')
-    model.add_design_var('V', lower=40.0, upper=300.0)
+    model.add_objective('fuel_rate.fr', ref=1.0)
+    model.add_design_var('V', lower=50.0, upper=300.0, ref=150.0)
 
     prob.driver = om.ScipyOptimizeDriver()
     prob.driver.options['optimizer'] = 'SLSQP'
@@ -628,7 +626,6 @@ def optimize_loiter_speed(params: AircraftParams) -> dict:
     prob.driver.options['tol'] = 1e-9
 
     prob.setup()
-    model.approx_totals(method='fd', step=0.1)
     prob.run_driver()
 
     V_opt = prob.get_val('V')[0]
