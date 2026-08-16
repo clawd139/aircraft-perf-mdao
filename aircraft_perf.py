@@ -68,6 +68,12 @@ class AircraftParams:
     wing_area: Optional[float] = None   # m², computed from span*chord if None
     altitude_cruise: float = 10668.0    # m (35,000 ft default)
     altitude_field: float = 0.0         # m (field elevation)
+    # --- Turboprop support ---
+    propulsion_type: str = "jet"        # "jet" or "turboprop"
+    BSFC: float = 0.0                   # brake-specific fuel consumption, kg/(kW·s)
+    # Typical turboprop: 0.286 kg/kWh = 7.94e-5 kg/(kW·s) for PW123
+    eta_prop: float = 0.82              # propeller efficiency
+    power_per_engine: float = 0.0       # W (shaft power per engine)
 
     def __post_init__(self):
         if self.wing_area is None:
@@ -268,18 +274,15 @@ def optimal_speeds(params: AircraftParams) -> dict:
 
     For a parabolic drag polar CD = CD0 + k*CL²:
 
-    - Optimal cruise (max range, jet): V = sqrt(2*W/(rho*S)) * (CD0/k)^(1/4)
-      This maximizes V*CL/CD = V / (CD/CL), i.e., maximizes range.
+    **JET (thrust-rated, TSFC):**
+    - Max endurance (loiter): CL = sqrt(CD0/k) — min drag
+    - Max range (cruise): CL = sqrt(CD0/(3k)) — drag is higher but V is much higher
 
-    - Optimal loiter (max endurance, jet): V = sqrt(2*W/(rho*S)) * (k/CD0)^(1/4) * (1/sqrt(3))
-      Wait — for jets, max endurance is at min CD (max L/D), which is:
-      V = sqrt(2*W/(rho*S*sqrt(CD0/k)))
-      Actually for max endurance (min thrust required = min D):
-      CL_opt = sqrt(CD0/k),  CD_min = 2*sqrt(CD0*k),  (L/D)_max = sqrt(1/(4*CD0*k))
-      V_opt_endurance = sqrt(2*W/(rho*S*CL_opt))
-
-    - For max range (jet): CL = sqrt(3*CD0/k)
-      V_opt_range = sqrt(2*W/(rho*S*sqrt(3*CD0/k)))
+    **TURBOPROP (power-rated, BSFC):**
+    - Max range (cruise): CL = sqrt(CD0/k) — max L/D (fuel per distance = BSFC*D*V/(eta*V) = BSFC*D/eta)
+      Minimizing D minimizes power, and power/V = D, so min D = min fuel per distance for props
+    - Max endurance (loiter): CL = sqrt(3*CD0/k) — minimizes power required (D*V/eta)
+      Minimizing D*V: d(D*V)/dCL = 0 gives CL = sqrt(3*CD0/k)
     """
     atm = atmosphere(params.altitude_cruise)
     rho = atm['rho']
@@ -288,21 +291,30 @@ def optimal_speeds(params: AircraftParams) -> dict:
     CD0 = params.CD0
     k = params.k
 
-    # Max endurance (loiter) — min drag (thrust required), CL = sqrt(CD0/k)
-    # This gives the lowest speed where drag is minimized → max time aloft
-    CL_loiter = np.sqrt(CD0 / k)
-    V_loiter = np.sqrt(2 * W / (rho * S * CL_loiter))
-    CD_loiter = 2 * np.sqrt(CD0 * k)
-    LD_loiter = CL_loiter / CD_loiter
+    if params.propulsion_type == "turboprop":
+        # Turboprop: cruise at max L/D, loiter at min power speed
+        CL_cruise = np.sqrt(CD0 / k)       # max L/D → max range for prop
+        V_cruise = np.sqrt(2 * W / (rho * S * CL_cruise))
+        CD_cruise = 2 * np.sqrt(CD0 * k)
+        LD_cruise = CL_cruise / CD_cruise
 
-    # Max range (cruise, jet) — maximize V*CL/CD → CL = sqrt(CD0/(3k))
-    # Lower CL → higher V → more ground covered per kg of fuel
-    CL_cruise = np.sqrt(CD0 / (3 * k))
-    V_cruise = np.sqrt(2 * W / (rho * S * CL_cruise))
-    CD_cruise = CD0 + k * CL_cruise ** 2
-    LD_cruise = CL_cruise / CD_cruise
+        CL_loiter = np.sqrt(3 * CD0 / k)   # min power → max endurance for prop
+        V_loiter = np.sqrt(2 * W / (rho * S * CL_loiter))
+        CD_loiter = CD0 + k * CL_loiter ** 2
+        LD_loiter = CL_loiter / CD_loiter
+    else:
+        # Jet: cruise at sqrt(CD0/3k), loiter at max L/D
+        CL_cruise = np.sqrt(CD0 / (3 * k))
+        V_cruise = np.sqrt(2 * W / (rho * S * CL_cruise))
+        CD_cruise = CD0 + k * CL_cruise ** 2
+        LD_cruise = CL_cruise / CD_cruise
 
-    # Also compute max L/D speed (sometimes called best climb / glide speed)
+        CL_loiter = np.sqrt(CD0 / k)       # max L/D → max endurance for jet
+        V_loiter = np.sqrt(2 * W / (rho * S * CL_loiter))
+        CD_loiter = 2 * np.sqrt(CD0 * k)
+        LD_loiter = CL_loiter / CD_loiter
+
+    # Max L/D (same for both types)
     CL_maxLD = np.sqrt(CD0 / k)
     V_maxLD = np.sqrt(2 * W / (rho * S * CL_maxLD))
     LD_max = 1 / (2 * np.sqrt(CD0 * k))
@@ -333,6 +345,15 @@ def optimal_speeds(params: AircraftParams) -> dict:
 # Mission fuel burn calculation
 # ──────────────────────────────────────────────
 
+def _fuel_rate(params: AircraftParams, drag_N: float, V_ms: float) -> float:
+    """Compute fuel burn rate (kg/s) for the propulsion type."""
+    if params.propulsion_type == "turboprop":
+        power_W = drag_N * V_ms / params.eta_prop  # P = D*V/eta
+        return params.BSFC * power_W / 1000.0      # BSFC in kg/(kW·s), power in W → /1000
+    else:
+        return params.TSFC * drag_N
+
+
 def segment_fuel(params: AircraftParams, segment: MissionSegment,
                  current_weight_kg: float) -> dict:
     """
@@ -344,32 +365,43 @@ def segment_fuel(params: AircraftParams, segment: MissionSegment,
     S = params.wing_area
     CD0 = params.CD0
     k = params.k
-    tsfc = params.TSFC
 
     if segment.name == "taxi":
-        # Taxi: idle thrust, low speed
+        # Taxi: idle thrust/power, low speed
         duration = segment.duration_s
-        thrust = params.num_engines * params.thrust_per_engine * 0.07  # ~7% thrust
-        fuel_rate = tsfc * thrust
+        if params.propulsion_type == "turboprop":
+            power = params.num_engines * params.power_per_engine * 0.07
+            fuel_rate = params.BSFC * power / 1000.0
+            thrust = power * params.eta_prop / 5.0  # equiv thrust at taxi speed
+        else:
+            thrust = params.num_engines * params.thrust_per_engine * 0.07
+            fuel_rate = params.TSFC * thrust
         fuel_burn = fuel_rate * duration
         return {
             "fuel_burn_kg": fuel_burn,
             "fuel_rate_kg_s": fuel_rate,
             "duration_s": duration,
-            "speed_ms": 5.0,  # taxi speed ~5 m/s
+            "speed_ms": 5.0,
             "thrust_N": thrust,
         }
 
     elif segment.name == "takeoff":
-        # Takeoff: full thrust, CL = CL_max/1.2 for rotation
         duration = segment.duration_s
-        thrust = params.num_engines * params.thrust_per_engine  # max thrust
-        fuel_rate = tsfc * thrust
+        if params.propulsion_type == "turboprop":
+            power = params.num_engines * params.power_per_engine  # max power
+            fuel_rate = params.BSFC * power / 1000.0
+            # equiv thrust at takeoff speed
+            rho_field = atmosphere(params.altitude_field)["rho"]
+            V_stall = np.sqrt(2 * W / (rho_field * S * params.CL_max))
+            V_to = 1.2 * V_stall
+            thrust = power * params.eta_prop / V_to
+        else:
+            thrust = params.num_engines * params.thrust_per_engine
+            fuel_rate = params.TSFC * thrust
+            rho_field = atmosphere(params.altitude_field)["rho"]
+            V_stall = np.sqrt(2 * W / (rho_field * S * params.CL_max))
+            V_to = 1.2 * V_stall
         fuel_burn = fuel_rate * duration
-        # Takeoff speed ~1.2 * stall speed
-        rho_field = atmosphere(params.altitude_field)["rho"]
-        V_stall = np.sqrt(2 * W / (rho_field * S * params.CL_max))
-        V_to = 1.2 * V_stall
         return {
             "fuel_burn_kg": fuel_burn,
             "fuel_rate_kg_s": fuel_rate,
@@ -383,30 +415,33 @@ def segment_fuel(params: AircraftParams, segment: MissionSegment,
         opt = optimal_speeds(params)
         V = opt["cruise_speed_ms"]
         CL = opt["cruise_CL"]
-        duration = segment.distance_m / V  # s = distance / speed
+        duration = segment.distance_m / V
         rho = atmosphere(segment.altitude_m or params.altitude_cruise)["rho"]
         q = 0.5 * rho * V ** 2
         CD = CD0 + k * CL ** 2
         drag = q * S * CD
-        thrust = drag  # level flight, thrust = drag
-        fuel_rate = tsfc * thrust
+        fuel_rate = _fuel_rate(params, drag, V)
         fuel_burn = fuel_rate * duration
         return {
             "fuel_burn_kg": fuel_burn,
             "fuel_rate_kg_s": fuel_rate,
             "duration_s": duration,
             "speed_ms": V,
-            "thrust_N": thrust,
+            "thrust_N": drag,
         }
 
     elif segment.name == "land":
-        # Landing: approach at 1.3*V_stall, idle thrust
         duration = segment.duration_s
         rho_field = atmosphere(params.altitude_field)["rho"]
         V_stall = np.sqrt(2 * W / (rho_field * S * params.CL_max))
         V_land = 1.3 * V_stall
-        thrust = params.num_engines * params.thrust_per_engine * 0.05  # ~5% thrust (idle)
-        fuel_rate = tsfc * thrust
+        if params.propulsion_type == "turboprop":
+            power = params.num_engines * params.power_per_engine * 0.05
+            fuel_rate = params.BSFC * power / 1000.0
+            thrust = power * params.eta_prop / V_land
+        else:
+            thrust = params.num_engines * params.thrust_per_engine * 0.05
+            fuel_rate = params.TSFC * thrust
         fuel_burn = fuel_rate * duration
         return {
             "fuel_burn_kg": fuel_burn,
@@ -417,7 +452,7 @@ def segment_fuel(params: AircraftParams, segment: MissionSegment,
         }
 
     else:
-        # Generic segment — fly at specified speed or optimal
+        # Generic segment
         if segment.duration_s > 0:
             duration = segment.duration_s
         elif segment.distance_m > 0:
@@ -425,8 +460,13 @@ def segment_fuel(params: AircraftParams, segment: MissionSegment,
             duration = segment.distance_m / opt["cruise_speed_ms"]
         else:
             duration = 0.0
-        thrust = params.num_engines * params.thrust_per_engine * 0.30
-        fuel_rate = tsfc * thrust
+        if params.propulsion_type == "turboprop":
+            power = params.num_engines * params.power_per_engine * 0.30
+            fuel_rate = params.BSFC * power / 1000.0
+            thrust = power * params.eta_prop / 50.0
+        else:
+            thrust = params.num_engines * params.thrust_per_engine * 0.30
+            fuel_rate = params.TSFC * thrust
         fuel_burn = fuel_rate * duration
         return {
             "fuel_burn_kg": fuel_burn,
@@ -502,6 +542,8 @@ def optimize_cruise_speed(params: AircraftParams) -> dict:
     ivc.add_output('k', val=params.k)
     ivc.add_output('W', val=params.MTOW * G, units='N')
     ivc.add_output('TSFC', val=params.TSFC, units='1/s')
+    ivc.add_output('BSFC', val=params.BSFC, units='kg/(kW*s)')
+    ivc.add_output('eta_prop', val=params.eta_prop)
     model.add_subsystem('ivc', ivc, promotes=['*'])
 
     # CL from level flight balance
@@ -526,16 +568,28 @@ def optimize_cruise_speed(params: AircraftParams) -> dict:
     model.connect('V', 'drag_calc.V')
     model.connect('CL_calc.CL', 'drag_calc.CL')
 
-    # Objective: fuel per distance = TSFC * D / V
-    model.add_subsystem('fuel_per_dist', om.ExecComp(
-        'fpd = TSFC * D / V',
-        fpd={'units': 'kg/m'},
-        D={'units': 'N'},
-        V={'units': 'm/s'},
-        TSFC={'units': '1/s'},
-    ), promotes=['TSFC'])
-    model.connect('drag_calc.D', 'fuel_per_dist.D')
-    model.connect('V', 'fuel_per_dist.V')
+    if params.propulsion_type == "turboprop":
+        # Fuel per distance = BSFC * P / (1000 * V) = BSFC * D * V / (eta * 1000 * V) = BSFC * D / (eta * 1000)
+        # Minimizing D minimizes fuel per distance for turboprop
+        model.add_subsystem('fuel_per_dist', om.ExecComp(
+            'fpd = BSFC * D / (eta_prop * 1000.0)',
+            fpd={'units': 'kg/m'},
+            D={'units': 'N'},
+            BSFC={'units': 'kg/(kW*s)'},
+            eta_prop={'val': 0.82},
+        ), promotes=['BSFC'])
+        model.connect('drag_calc.D', 'fuel_per_dist.D')
+    else:
+        # Jet: fuel per distance = TSFC * D / V
+        model.add_subsystem('fuel_per_dist', om.ExecComp(
+            'fpd = TSFC * D / V',
+            fpd={'units': 'kg/m'},
+            D={'units': 'N'},
+            V={'units': 'm/s'},
+            TSFC={'units': '1/s'},
+        ), promotes=['TSFC'])
+        model.connect('drag_calc.D', 'fuel_per_dist.D')
+        model.connect('V', 'fuel_per_dist.V')
 
     # Objective and design var — scale for optimizer convergence
     model.add_objective('fuel_per_dist.fpd', ref=0.01)
@@ -586,6 +640,8 @@ def optimize_loiter_speed(params: AircraftParams) -> dict:
     ivc.add_output('k', val=params.k)
     ivc.add_output('W', val=params.MTOW * G, units='N')
     ivc.add_output('TSFC', val=params.TSFC, units='1/s')
+    ivc.add_output('BSFC', val=params.BSFC, units='kg/(kW*s)')
+    ivc.add_output('eta_prop', val=params.eta_prop)
     model.add_subsystem('ivc', ivc, promotes=['*'])
 
     model.add_subsystem('CL_calc', om.ExecComp(
@@ -608,14 +664,28 @@ def optimize_loiter_speed(params: AircraftParams) -> dict:
     model.connect('V', 'drag_calc.V')
     model.connect('CL_calc.CL', 'drag_calc.CL')
 
-    # Objective: fuel rate = TSFC * D (minimize for max endurance)
-    model.add_subsystem('fuel_rate', om.ExecComp(
-        'fr = TSFC * D',
-        fr={'units': 'kg/s'},
-        D={'units': 'N'},
-        TSFC={'units': '1/s'},
-    ), promotes=['TSFC'])
-    model.connect('drag_calc.D', 'fuel_rate.D')
+    if params.propulsion_type == "turboprop":
+        # Fuel rate = BSFC * P / 1000 = BSFC * D * V / (eta * 1000)
+        # Minimize D*V (power required) for max endurance
+        model.add_subsystem('fuel_rate', om.ExecComp(
+            'fr = BSFC * D * V / (eta_prop * 1000.0)',
+            fr={'units': 'kg/s'},
+            D={'units': 'N'},
+            V={'units': 'm/s'},
+            BSFC={'units': 'kg/(kW*s)'},
+            eta_prop={'val': 0.82},
+        ), promotes=['BSFC'])
+        model.connect('drag_calc.D', 'fuel_rate.D')
+        model.connect('V', 'fuel_rate.V')
+    else:
+        # Jet: fuel rate = TSFC * D (minimize D for max endurance)
+        model.add_subsystem('fuel_rate', om.ExecComp(
+            'fr = TSFC * D',
+            fr={'units': 'kg/s'},
+            D={'units': 'N'},
+            TSFC={'units': '1/s'},
+        ), promotes=['TSFC'])
+        model.connect('drag_calc.D', 'fuel_rate.D')
 
     model.add_objective('fuel_rate.fr', ref=1.0)
     model.add_design_var('V', lower=50.0, upper=300.0, ref=150.0)
@@ -660,8 +730,17 @@ def print_mission_report(params: AircraftParams, mission: Mission, summary: dict
     print(f"  Aspect Ratio:      {params.AR:>10.2f}")
     print(f"  CD0:               {params.CD0:>10.4f}")
     print(f"  k (induced):       {params.k:>10.4f}")
-    print(f"  TSFC:              {params.TSFC:>10.2e} 1/s")
-    print(f"  Engines:           {params.num_engines} x {params.thrust_per_engine/1000:.0f} kN")
+    if params.propulsion_type == "turboprop":
+        print(f"  Propulsion:        TURBOPROP")
+        print(f"  BSFC:              {params.BSFC*3600:>10.3f} kg/(kW·h)")
+        print(f"  Prop efficiency:   {params.eta_prop:>10.2f}")
+        print(f"  Engines:           {params.num_engines} x "
+              f"{params.power_per_engine/1000:.0f} kW")
+    else:
+        print(f"  Propulsion:        JET")
+        print(f"  TSFC:              {params.TSFC:>10.2e} 1/s")
+        print(f"  Engines:           {params.num_engines} x "
+              f"{params.thrust_per_engine/1000:.0f} kN")
     print()
 
     # Optimal speeds
@@ -754,37 +833,57 @@ def print_optimization_results(cruise_opt: dict, loiter_opt: dict,
 # ──────────────────────────────────────────────
 
 def main():
-    """Example: Boeing 737-800-class aircraft on a 1000 nm mission."""
+    """Run aircraft performance analysis."""
     import argparse
 
     parser = argparse.ArgumentParser(
         description="Aircraft performance analysis using OpenMDAO")
-    parser.add_argument('--wingspan', type=float, default=35.79,
-                        help='Wingspan in meters (default: 35.79)')
-    parser.add_argument('--chord', type=float, default=4.17,
-                        help='Mean aerodynamic chord in meters (default: 4.17)')
-    parser.add_argument('--cl-max', type=float, default=2.2,
-                        help='Max lift coefficient (default: 2.2)')
-    parser.add_argument('--cl-cruise', type=float, default=0.5,
-                        help='Cruise lift coefficient (default: 0.5)')
-    parser.add_argument('--cd0', type=float, default=0.018,
-                        help='Zero-lift drag coefficient (default: 0.018)')
-    parser.add_argument('--k', type=float, default=0.045,
-                        help='Induced drag factor (default: 0.045)')
-    parser.add_argument('--mtow', type=float, default=79010,
-                        help='Max takeoff weight in kg (default: 79010)')
-    parser.add_argument('--oew', type=float, default=41130,
-                        help='Operating empty weight in kg (default: 41130)')
-    parser.add_argument('--fuel', type=float, default=21000,
-                        help='Fuel capacity in kg (default: 21000)')
-    parser.add_argument('--tsfc', type=float, default=1.78e-5,
-                        help='TSFC in 1/s (default: 1.78e-5)')
-    parser.add_argument('--engines', type=int, default=2,
-                        help='Number of engines (default: 2)')
-    parser.add_argument('--thrust', type=float, default=121000,
-                        help='Thrust per engine in N (default: 121000)')
-    parser.add_argument('--altitude', type=float, default=10668,
-                        help='Cruise altitude in meters (default: 10668)')
+
+    # Presets
+    parser.add_argument('--preset', type=str, default=None,
+                        choices=['737', 'cl415', 'c172'],
+                        help='Aircraft preset: 737 (737-800), cl415 (CL-415), c172 (Cessna 172)')
+
+    # Aircraft parameters
+    parser.add_argument('--wingspan', type=float, default=None,
+                        help='Wingspan in meters')
+    parser.add_argument('--chord', type=float, default=None,
+                        help='Mean aerodynamic chord in meters')
+    parser.add_argument('--cl-max', type=float, default=None,
+                        help='Max lift coefficient')
+    parser.add_argument('--cl-cruise', type=float, default=None,
+                        help='Cruise lift coefficient')
+    parser.add_argument('--cd0', type=float, default=None,
+                        help='Zero-lift drag coefficient')
+    parser.add_argument('--k', type=float, default=None,
+                        help='Induced drag factor')
+    parser.add_argument('--mtow', type=float, default=None,
+                        help='Max takeoff weight in kg')
+    parser.add_argument('--oew', type=float, default=None,
+                        help='Operating empty weight in kg')
+    parser.add_argument('--fuel', type=float, default=None,
+                        help='Fuel capacity in kg')
+    parser.add_argument('--tsfc', type=float, default=None,
+                        help='TSFC in 1/s (jet)')
+    parser.add_argument('--bsfc', type=float, default=None,
+                        help='BSFC in kg/kWh (turboprop, will be converted)')
+    parser.add_argument('--eta-prop', type=float, default=None,
+                        help='Propeller efficiency (turboprop)')
+    parser.add_argument('--power', type=float, default=None,
+                        help='Power per engine in W (turboprop)')
+    parser.add_argument('--engines', type=int, default=None,
+                        help='Number of engines')
+    parser.add_argument('--thrust', type=float, default=None,
+                        help='Thrust per engine in N (jet)')
+    parser.add_argument('--altitude', type=float, default=None,
+                        help='Cruise altitude in meters')
+    parser.add_argument('--propulsion', type=str, default=None,
+                        choices=['jet', 'turboprop'],
+                        help='Propulsion type')
+    parser.add_argument('--wing-area', type=float, default=None,
+                        help='Wing area in m² (overrides span*chord)')
+
+    # Mission parameters
     parser.add_argument('--taxi-time', type=float, default=600,
                         help='Taxi time in seconds (default: 600)')
     parser.add_argument('--takeoff-time', type=float, default=60,
@@ -797,29 +896,83 @@ def main():
                         help='Skip OpenMDAO optimization (analytical only)')
     args = parser.parse_args()
 
+    # --- Presets ---
+    presets = {
+        '737': dict(
+            wingspan=35.79, chord=4.17, cl_max=2.2, cl_cruise=0.5,
+            cd0=0.018, k=0.045, mtow=79010, oew=41130, fuel=21000,
+            tsfc=1.78e-5, engines=2, thrust=121000, altitude=10668,
+            propulsion='jet', cruise_distance=1852000,
+        ),
+        'cl415': dict(
+            wingspan=28.38, wing_area=100.0, cl_max=2.19, cl_cruise=0.43,
+            cd0=0.0414, k=0.0507, mtow=19890, oew=12880, fuel=4650,
+            bsfc=0.286/3600, eta_prop=0.82, power=1775000, engines=2,
+            altitude=1500, propulsion='turboprop',
+            cruise_distance=2427000,  # ferry range
+        ),
+        'c172': dict(
+            wingspan=11.0, chord=1.5, cl_max=1.8, cl_cruise=0.4,
+            cd0=0.028, k=0.052, mtow=1110, oew=770, fuel=144,
+            bsfc=0.286/3600, eta_prop=0.80, power=120000, engines=1,
+            altitude=2438, propulsion='turboprop',
+            cruise_distance=1277000,  # ~690 nm
+        ),
+    }
+
+    p = {}
+    if args.preset:
+        p = presets[args.preset].copy()
+    else:
+        # Default to 737 if nothing specified
+        p = presets['737'].copy()
+
+    # Override with CLI args
+    cli_map = {
+        'wingspan': args.wingspan, 'chord': args.chord,
+        'cl_max': args.cl_max, 'cl_cruise': args.cl_cruise,
+        'cd0': args.cd0, 'k': args.k, 'mtow': args.mtow,
+        'oew': args.oew, 'fuel': args.fuel, 'tsfc': args.tsfc,
+        'bsfc': args.bsfc / 3600 if args.bsfc is not None else None, 'eta_prop': args.eta_prop,
+        'power': args.power, 'engines': args.engines,
+        'thrust': args.thrust, 'altitude': args.altitude,
+        'propulsion': args.propulsion, 'wing_area': args.wing_area,
+    }
+    for key, val in cli_map.items():
+        if val is not None:
+            p[key] = val
+
+    # Mission (use preset cruise distance if set, else CLI default)
+    cruise_dist = p.pop('cruise_distance', args.cruise_distance)
+
     # Build aircraft params
     params = AircraftParams(
-        wingspan=args.wingspan,
-        chord=args.chord,
-        CL_max=args.cl_max,
-        CL_cruise=args.cl_cruise,
-        CD0=args.cd0,
-        k=args.k,
-        MTOW=args.mtow,
-        OEW=args.oew,
-        fuel_capacity=args.fuel,
-        TSFC=args.tsfc,
-        num_engines=args.engines,
-        thrust_per_engine=args.thrust,
-        altitude_cruise=args.altitude,
+        wingspan=p['wingspan'],
+        chord=p.get('chord', p['wingspan'] / 8.0),
+        CL_max=p['cl_max'],
+        CL_cruise=p['cl_cruise'],
+        CD0=p['cd0'],
+        k=p['k'],
+        MTOW=p['mtow'],
+        OEW=p['oew'],
+        fuel_capacity=p['fuel'],
+        TSFC=p.get('tsfc', 1.78e-5),
+        num_engines=p.get('engines', 2),
+        thrust_per_engine=p.get('thrust', 121000),
+        wing_area=p.get('wing_area'),
+        altitude_cruise=p.get('altitude', 10668),
+        propulsion_type=p.get('propulsion', 'jet'),
+        BSFC=p.get('bsfc', 0.0),
+        eta_prop=p.get('eta_prop', 0.82),
+        power_per_engine=p.get('power', 0.0),
     )
 
     # Build mission
     mission = Mission()
     mission.add("taxi", duration_s=args.taxi_time)
     mission.add("takeoff", duration_s=args.takeoff_time)
-    mission.add("cruise", distance_m=args.cruise_distance,
-                altitude_m=args.altitude)
+    mission.add("cruise", distance_m=cruise_dist,
+                altitude_m=params.altitude_cruise)
     mission.add("land", duration_s=args.land_time)
 
     # Run mission analysis
